@@ -4,6 +4,14 @@ Le bot a ses propres numéros de version, indépendants de ceux de NeoFrag Rebor
 la version du site qu'elle demande. Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/),
 et les numéros le [versionnage sémantique](https://semver.org/lang/fr/).
 
+## [0.3.2] — 2026-12-28
+
+Demande NeoFrag Reborn **1.2.12** ou plus récent, comme la 0.3.1.
+
+### Sécurité
+- **ws 8.23.2 et discord.js 14.28.1** : la bibliothèque qui tient la connexion avec Discord avait une faille publiée, qui
+  permettait d'épuiser la mémoire du bot (GHSA-37g9-w4hg-h9qr).
+
 ## [0.3.1] — 2026-11-02
 
 Demande NeoFrag Reborn **1.2.12** ou plus récent, comme la 0.3.0.

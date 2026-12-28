@@ -1,8 +1,8 @@
 <div align="center">
 
-<a href="https://neofrag-reborn.xyz"><img src="https://neofrag-reborn.xyz/themes/vitrine/images/partage/fr.png" alt="NeoFrag Reborn — le CMS libre des communautés" width="720"></a>
+<a href="https://neofrag-reborn.xyz"><img src="docs/identite/banniere.png" alt="NeoFrag Reborn — le bot Discord" width="820"></a>
 
-# Le bot Discord de NeoFrag Reborn
+# <img src="docs/identite/logo.svg" alt="" width="34"> Le bot Discord de NeoFrag Reborn
 
 **Il relie un site NeoFrag Reborn et son serveur Discord — et se règle entièrement depuis l'administration du site.**
 
@@ -22,6 +22,9 @@
 Le bot est un programme à part, qui tourne en permanence sur une machine allumée (un VPS, un
 Raspberry Pi, un PC) : un hébergement mutualisé ne peut pas le faire tourner, le site, lui, n'en a pas
 besoin.
+
+> 🤖 **Ses propres versions.** Le bot se publie à part du CMS, avec son propre
+> [journal des versions](CHANGELOG.md) ; il se règle depuis l'administration du site.
 
 ## ✨ Ce qu'il fait
 
@@ -80,6 +83,11 @@ installation.
 - 💡 Une question, une idée : le [serveur Discord](https://discord.gg/UmBRbwxtch).
 - 🔒 Une faille de sécurité : jamais d'issue publique — la
   [politique de sécurité](https://github.com/NeoFragReborn/.github/blob/main/SECURITY.md).
+
+## 🎨 Identité
+
+Le logo et la bannière viennent du kit d'identité de NeoFrag Reborn (`docs/identite` : logo de 1024 à 16 px,
+favicon, bannière), dans les couleurs et les polices du site.
 
 ## 📜 Licence
 
