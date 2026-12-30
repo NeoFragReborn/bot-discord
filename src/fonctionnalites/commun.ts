@@ -1,9 +1,10 @@
 /**
- * Ce que partagent les fonctionnalités qui recopient le site dans un salon Forum (le forum, le
- * Bugtracker) : le webhook du bot dans le salon, et la signature d'un auteur du site.
+ * Ce que partagent les fonctionnalités : pour celles qui recopient le site dans un salon Forum (le forum, le
+ * Bugtracker), le webhook du bot dans le salon et la signature d'un auteur du site ; pour les sanctions, les bannis
+ * du serveur.
  */
 
-import type { ForumChannel, Webhook } from 'discord.js';
+import { DiscordAPIError, RESTJSONErrorCodes, type ForumChannel, type Guild, type GuildBan, type Webhook } from 'discord.js';
 import type { Textes } from '../i18n.js';
 import type { Site } from '../site.js';
 import { nomDeWebhook } from './forum/markdown.js';
@@ -46,4 +47,41 @@ export async function signature(site: Site, auteur: { id: number; username: stri
     }
 
     return { nom: nomDeWebhook(nomExterne ?? ''), avatar: null };
+}
+
+/** Ce que Discord rend de bannis, au plus, par requête. */
+const BANNIS_PAR_PAGE = 1_000;
+
+/** Tous les bannis du serveur, page après page : `bans.fetch()` sans option ne lit que la première. */
+export async function tousLesBannis(guilde: Guild): Promise<GuildBan[]> {
+    const bannis: GuildBan[] = [];
+    let apres = '0';
+
+    for (;;) {
+        // Sans les garder en mémoire : ils peuvent être des milliers.
+        const lot = await guilde.bans.fetch({ limit: BANNIS_PAR_PAGE, after: apres, cache: false });
+
+        bannis.push(...lot.values());
+
+        if (lot.size < BANNIS_PAR_PAGE) {
+            return bannis;
+        }
+
+        // Le plus grand identifiant de la page, quel que soit son ordre.
+        apres = [...lot.keys()].reduce((a, b) => (BigInt(b) > BigInt(a) ? b : a), apres);
+    }
+}
+
+const ABSENCES: readonly (number | string)[] = [RESTJSONErrorCodes.UnknownMember, RESTJSONErrorCodes.UnknownUser, RESTJSONErrorCodes.UnknownBan];
+
+/**
+ * Pour un `.catch()` : NULL quand Discord répond que ce membre ou ce bannissement n'existe pas. Toute autre erreur
+ * (une panne, un droit qui manque) remonte : la prendre pour une absence ferait croire le travail fait.
+ */
+export function siAbsent(erreur: unknown): null {
+    if (erreur instanceof DiscordAPIError && ABSENCES.includes(erreur.code)) {
+        return null;
+    }
+
+    throw erreur;
 }

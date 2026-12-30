@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EXCLUSION_MAX_MS, application, exclusionAPoser, raisonDuBan, sanctionDuBan, versLeSite } from './regles.js';
+import { EXCLUSION_MAX_MS, PAS_PLAFOND_MS, application, exclusionAPoser, leveeDuBan, leveeDuMuet, muetsAAppliquer, raisonDuBan, sanctionDuBan, versLeSite, type SanctionSituee } from './regles.js';
 
 const maintenant = Date.UTC(2026, 9, 16, 12);
 const dans = (jours: number): number => Math.round((maintenant + jours * 86_400_000) / 1_000);
@@ -50,4 +50,70 @@ test('de Discord vers le site : un ban devient définitif, une exclusion un muet
 test('de Discord vers le site : débannir et retirer l’exclusion lèvent', () => {
     assert.deepEqual(versLeSite({ action: 'unban', executeur: '7', bot: '9' }, maintenant), { faire: 'lever', type: 'ban_perm' });
     assert.deepEqual(versLeSite({ action: 'timeout', executeur: '7', bot: '9', jusqua: null }, maintenant), { faire: 'lever', type: 'mute' });
+});
+
+const sanction = (sanction_id: number, type: SanctionSituee['type'], expires_at: number | null, origine: SanctionSituee['origine'] = 'site'): SanctionSituee => ({ sanction_id, type, expires_at, origine });
+const HEURE = 3_600_000;
+const JOUR = 24 * HEURE;
+
+test('un muet de plus de 28 jours pose une heure pile, jamais au-delà de ce que Discord permet', () => {
+    const aLaMilliseconde = maintenant + 17 * 60_000 + 3_456;
+    const voulu = application(sanction(1, 'mute', null), aLaMilliseconde);
+
+    assert.ok(voulu.faire === 'exclure');
+    assert.equal(voulu.jusqua % PAS_PLAFOND_MS, 0);
+    assert.ok(voulu.jusqua <= aLaMilliseconde + EXCLUSION_MAX_MS && voulu.jusqua > aLaMilliseconde + EXCLUSION_MAX_MS - PAS_PLAFOND_MS);
+    assert.deepEqual(leveeDuMuet(sanction(1, 'mute', null), voulu.jusqua, [], aLaMilliseconde + 5 * JOUR), { faire: 'retirer' }, 'reconnue des jours après');
+});
+
+test('un muet levé retire l’exclusion qui a son échéance', () => {
+    assert.deepEqual(leveeDuMuet(sanction(1, 'mute', dans(3)), dans(3) * 1_000, [], maintenant), { faire: 'retirer' });
+    assert.deepEqual(leveeDuMuet(sanction(1, 'mute', dans(3)), null, [], maintenant), { faire: 'rien' });
+    assert.deepEqual(leveeDuMuet(sanction(1, 'mute', dans(3)), maintenant - 1, [], maintenant), { faire: 'rien' }, 'déjà finie');
+});
+
+test('l’exclusion d’un modérateur reste, plus longue ou plus courte que le muet levé', () => {
+    const duModerateur = maintenant + 7 * JOUR + 12_345;
+
+    assert.deepEqual(leveeDuMuet(sanction(1, 'mute', dans(1)), duModerateur, [], maintenant), { faire: 'laisser' });
+    assert.deepEqual(leveeDuMuet(sanction(1, 'mute', dans(20)), duModerateur, [], maintenant), { faire: 'laisser' });
+    assert.deepEqual(leveeDuMuet(sanction(1, 'mute', null), duModerateur, [], maintenant), { faire: 'laisser' });
+});
+
+test('un autre muet qui court encore donne son échéance à l’exclusion ; un bannissement, non', () => {
+    const leve = sanction(1, 'mute', dans(10));
+
+    assert.deepEqual(leveeDuMuet(leve, dans(10) * 1_000, [sanction(2, 'mute', dans(1)), sanction(3, 'mute', dans(4))], maintenant), { faire: 'remplacer', par: 3, jusqua: dans(4) * 1_000 });
+    assert.deepEqual(leveeDuMuet(leve, dans(10) * 1_000, [sanction(2, 'ban_perm', null)], maintenant), { faire: 'retirer' });
+    assert.deepEqual(leveeDuMuet(leve, dans(10) * 1_000, [sanction(2, 'mute', dans(-1))], maintenant), { faire: 'retirer' }, 'échu entre-temps');
+});
+
+test('une exclusion venue de Discord se reconnaît à quelques secondes près', () => {
+    assert.deepEqual(leveeDuMuet(sanction(1, 'mute', dans(2), 'discord'), dans(2) * 1_000 - 2_345, [], maintenant), { faire: 'retirer' });
+    assert.deepEqual(leveeDuMuet(sanction(1, 'mute', dans(2), 'discord'), dans(2) * 1_000 + HEURE, [], maintenant), { faire: 'laisser' });
+});
+
+test('de plusieurs muets d’un membre, seul le plus long s’applique', () => {
+    const de = (discord_id: string, s: SanctionSituee) => ({ ...s, discord_id });
+    const retenus = muetsAAppliquer([de('7', sanction(1, 'mute', dans(9))), de('7', sanction(2, 'mute', dans(1))), de('8', sanction(3, 'mute', dans(1))), de('8', sanction(4, 'mute', null)), de('9', sanction(5, 'ban_perm', null))]);
+
+    assert.deepEqual(retenus.map((s) => s.sanction_id), [1, 4]);
+});
+
+test('un bannissement du bot tient tant qu’un autre bannissement du site court', () => {
+    const leve = sanction(1, 'ban_temp', dans(3));
+
+    assert.deepEqual(leveeDuBan(leve, 1, []), { faire: 'retirer' });
+    assert.deepEqual(leveeDuBan(leve, 1, [sanction(2, 'mute', null)]), { faire: 'retirer' }, 'un muet ne bannit pas');
+    assert.deepEqual(leveeDuBan(leve, 1, [sanction(2, 'ban_perm', null)]), { faire: 'laisser' });
+    assert.deepEqual(leveeDuBan(sanction(2, 'ban_perm', null), 1, []), { faire: 'retirer' }, 'posé pour une sanction finie depuis');
+});
+
+test('un bannissement posé par un humain ne tombe que si le site l’a reçu de Discord', () => {
+    const venu = sanction(1, 'ban_perm', null, 'discord');
+
+    assert.deepEqual(leveeDuBan(sanction(1, 'ban_perm', null), null, []), { faire: 'laisser' });
+    assert.deepEqual(leveeDuBan(venu, null, []), { faire: 'retirer' });
+    assert.deepEqual(leveeDuBan(venu, null, [sanction(2, 'ban_perm', null, 'discord')]), { faire: 'laisser' });
+    assert.deepEqual(leveeDuBan(venu, null, [sanction(2, 'ban_temp', dans(3))]), { faire: 'reprendre', par: 2 });
 });

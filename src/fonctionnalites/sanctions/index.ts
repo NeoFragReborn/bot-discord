@@ -6,7 +6,8 @@
  * 28 jours que Discord permet), un bannissement temporaire un bannissement levé à l'échéance, un bannissement définitif
  * un bannissement. Seulement ceux de TOUT le site, effectifs : un avertissement, une restriction, un shadow ban ne
  * passent jamais. Une levée sur le site lève sur Discord ce que le bot y avait posé, et ce qui venait de Discord — rien
- * d'autre : un bannissement du bot se reconnaît à sa raison, qui porte le numéro de la sanction.
+ * d'autre : un bannissement du bot se reconnaît à sa raison, qui porte le numéro de la sanction, et une exclusion à son
+ * échéance (regles.ts). Une autre sanction du membre qui court encore garde la main.
  *
  * De Discord vers le site (réglage « discord_vers_site », éteint par défaut) : le journal d'audit du serveur dit qui a
  * banni ou exclu. Si c'est un modérateur HUMAIN dont le compte Discord est relié à un compte du site qui en a le droit,
@@ -14,14 +15,17 @@
  * reste sur Discord, et le journal le dit.
  *
  * Le bot relit toutes les sanctions en cours au démarrage, puis toutes les dix minutes : une échéance passée pendant
- * qu'il dormait, une levée entre-temps, un muet à renouveler sont rattrapés.
+ * qu'il dormait, une levée entre-temps ou que Discord a refusée, un muet à renouveler sont rattrapés. Seule exception : la
+ * levée d'un bannissement venu de Discord, que Discord refuserait, n'est retentée que jusqu'au redémarrage — ensuite, rien
+ * ne distinguerait ce bannissement d'un autre, prononcé depuis par un modérateur.
  */
 
-import { AuditLogEvent, Events, GatewayIntentBits, PermissionFlagsBits, type Guild, type GuildAuditLogsEntry } from 'discord.js';
+import { AuditLogEvent, Events, GatewayIntentBits, PermissionFlagsBits, type Guild, type GuildAuditLogsEntry, type GuildBan, type GuildMember } from 'discord.js';
 import { messageErreur } from '../../journal.js';
 import { ErreurSite, type Evenement, type SanctionDiscord } from '../../site.js';
+import { siAbsent, tousLesBannis } from '../commun.js';
 import type { Contexte, Fonctionnalite, Reglage } from '../types.js';
-import { REFUS_ATTENDUS, application, exclusionAPoser, raisonDuBan, sanctionDuBan, versLeSite } from './regles.js';
+import { REFUS_ATTENDUS, application, exclusionAPoser, leveeDuBan, leveeDuMuet, muetsAAppliquer, raisonDuBan, sanctionDuBan, versLeSite } from './regles.js';
 
 /** Toutes les dix minutes : les échéances et les renouvellements se rattrapent à ce rythme. */
 const INTERVALLE = 10 * 60_000;
@@ -46,6 +50,10 @@ export class SanctionsReliees implements Fonctionnalite {
     private dernierPassage = 0;
     private enCours = false;
     private avertis = new Set<string>();
+    /** Les levées que Discord ou le site ont fait échouer, par numéro de sanction : le passage suivant les refait. */
+    private leveesARefaire = new Map<number, SanctionDiscord>();
+    /** Les muets levés pendant que le bot dormait se repassent une fois, au premier passage réussi. */
+    private leveesRelues = false;
     private surAudit: ((entree: GuildAuditLogsEntry, guilde: Guild) => void) | null = null;
 
     async demarrer(ctx: Contexte): Promise<void> {
@@ -105,15 +113,11 @@ export class SanctionsReliees implements Fonctionnalite {
             return;
         }
 
-        try {
-            if (evenement.type === 'discord.sanction.revoked') {
-                await this.lever(ctx, sanction);
-            } else if (sanction.origine === 'site') {
-                // Une sanction venue de Discord y est déjà : la reposer ne servirait qu'à la doubler.
-                await this.appliquer(ctx, sanction);
-            }
-        } catch (erreur) {
-            this.erreur(ctx, sanction.discord_id, erreur);
+        if (evenement.type === 'discord.sanction.revoked') {
+            await this.leverOuRetenir(ctx, sanction);
+        } else if (sanction.origine === 'site') {
+            // Une sanction venue de Discord y est déjà : la reposer ne servirait qu'à la doubler.
+            await this.appliquer(ctx, sanction, true).catch((erreur: unknown) => this.erreur(ctx, sanction.discord_id, erreur));
         }
     }
 
@@ -128,25 +132,25 @@ export class SanctionsReliees implements Fonctionnalite {
 
         try {
             const enCours = await ctx.site.sanctions();
-            const actives = new Set<number>();
 
-            for (const s of enCours) {
-                actives.add(s.sanction_id);
-
-                if (s.origine === 'site') {
-                    await this.appliquer(ctx, s).catch((erreur: unknown) => this.erreur(ctx, s.discord_id, erreur));
+            if (!this.leveesRelues) {
+                for (const s of await ctx.site.mutesLeves()) {
+                    this.leveesARefaire.set(s.sanction_id, s);
                 }
+
+                this.leveesRelues = true;
             }
 
-            // Les bannissements que le bot a posés pour une sanction qui ne vaut plus : échue, ou levée pendant qu'il dormait.
-            for (const ban of (await ctx.guilde.bans.fetch()).values()) {
-                const numero = sanctionDuBan(ban.reason);
-
-                if (numero !== null && !actives.has(numero)) {
-                    await ctx.guilde.bans.remove(ban.user.id, raisonDuBan(numero, 'levée ou échue sur le site'));
-                    ctx.journal.info('Sanctions : %s est débanni (sanction n° %d levée ou échue).', ban.user.username, numero);
-                }
+            for (const s of [...this.leveesARefaire.values()]) {
+                await this.leverOuRetenir(ctx, s, enCours);
             }
+
+            // Avec l'intent « membres », la mémoire du bot suit les exclusions ; sans lui, il faut les relire.
+            for (const s of muetsAAppliquer(enCours.filter((x) => x.origine === 'site'))) {
+                await this.appliquer(ctx, s, !ctx.intents.members).catch((erreur: unknown) => this.erreur(ctx, s.discord_id, erreur));
+            }
+
+            await this.accorderBannissements(ctx, enCours);
         } catch (erreur) {
             ctx.journal.error('Sanctions : %s', messageErreur(erreur));
         } finally {
@@ -154,49 +158,117 @@ export class SanctionsReliees implements Fonctionnalite {
         }
     }
 
-    private async appliquer(ctx: Contexte, s: SanctionDiscord): Promise<void> {
+    /** Les bannissements du site qui manquent sur le serveur sont posés, ceux du bot qui ne valent plus sont levés. */
+    private async accorderBannissements(ctx: Contexte, enCours: readonly SanctionDiscord[]): Promise<void> {
+        const bans = enCours.filter((s) => s.type !== 'mute');
+        const actives = new Set(bans.map((s) => s.sanction_id));
+        const membres = new Set(bans.map((s) => s.discord_id));
+        const surLeServeur = new Map<string, GuildBan>((await tousLesBannis(ctx.guilde)).map((ban) => [ban.user.id, ban]));
+
+        for (const s of bans) {
+            if (s.origine === 'site' && !surLeServeur.has(s.discord_id)) {
+                await this.bannir(ctx, s).catch((erreur: unknown) => this.erreur(ctx, s.discord_id, erreur));
+            }
+        }
+
+        for (const [discordId, ban] of surLeServeur) {
+            const numero = sanctionDuBan(ban.reason);
+
+            // Échue, ou levée pendant qu'il dormait — sauf si un autre bannissement du site tient encore ce membre.
+            if (numero === null || actives.has(numero) || membres.has(discordId)) {
+                continue;
+            }
+
+            // Un banni qui résiste ne retient pas les suivants.
+            await this.debannir(ctx, ban, numero, 'levée ou échue sur le site').catch((erreur: unknown) => ctx.journal.error('Sanctions : %s', messageErreur(erreur)));
+        }
+    }
+
+    /** `relire` : demander l'exclusion en cours à Discord, au lieu de croire la mémoire du bot. */
+    private async appliquer(ctx: Contexte, s: SanctionDiscord, relire: boolean): Promise<void> {
         const voulu = application(s, Date.now());
 
         if (voulu.faire === 'bannir') {
-            const deja = await ctx.guilde.bans.fetch(s.discord_id).catch(() => null);
-
-            if (!deja) {
-                await ctx.guilde.bans.create(s.discord_id, { reason: raisonDuBan(s.sanction_id, 'sanction du site'), deleteMessageSeconds: 0 });
-                ctx.journal.info('Sanctions : %s est banni du serveur (sanction n° %d du site).', s.discord_id, s.sanction_id);
+            if (!(await ctx.guilde.bans.fetch({ user: s.discord_id, force: true }).catch(siAbsent))) {
+                await this.bannir(ctx, s);
             }
 
             return;
         }
 
         if (voulu.faire === 'exclure') {
-            const membre = await ctx.guilde.members.fetch(s.discord_id).catch(() => null);
+            const membre = await ctx.guilde.members.fetch({ user: s.discord_id, force: relire }).catch(siAbsent);
 
             // Pas sur le serveur : rien à exclure. Le tour suivant le rattrape s'il y revient.
             if (membre && exclusionAPoser(membre.communicationDisabledUntilTimestamp, voulu.jusqua, Date.now())) {
-                await membre.disableCommunicationUntil(voulu.jusqua, raisonDuBan(s.sanction_id, 'muet du site'));
-                ctx.journal.info('Sanctions : %s est exclu jusqu’au %s (sanction n° %d du site).', membre.displayName, new Date(voulu.jusqua).toISOString().slice(0, 16).replace('T', ' '), s.sanction_id);
+                await this.exclure(ctx, membre, voulu.jusqua, s.sanction_id);
             }
         }
     }
 
-    private async lever(ctx: Contexte, s: SanctionDiscord): Promise<void> {
-        if (s.type === 'mute') {
-            const membre = await ctx.guilde.members.fetch(s.discord_id).catch(() => null);
+    private async exclure(ctx: Contexte, membre: GuildMember, jusqua: number, sanctionId: number): Promise<void> {
+        await membre.disableCommunicationUntil(jusqua, raisonDuBan(sanctionId, 'muet du site'));
+        ctx.journal.info('Sanctions : %s est exclu jusqu’au %s (sanction n° %d du site).', membre.displayName, new Date(jusqua).toISOString().slice(0, 16).replace('T', ' '), sanctionId);
+    }
 
-            if (membre?.communicationDisabledUntilTimestamp && membre.communicationDisabledUntilTimestamp > Date.now()) {
+    private async bannir(ctx: Contexte, s: { discord_id: string; sanction_id: number }): Promise<void> {
+        await ctx.guilde.bans.create(s.discord_id, { reason: raisonDuBan(s.sanction_id, 'sanction du site'), deleteMessageSeconds: 0 });
+        ctx.journal.info('Sanctions : %s est banni du serveur (sanction n° %d du site).', s.discord_id, s.sanction_id);
+    }
+
+    private async debannir(ctx: Contexte, ban: GuildBan, sanctionId: number, pourquoi: string): Promise<void> {
+        await ctx.guilde.bans.remove(ban.user.id, raisonDuBan(sanctionId, pourquoi)).catch(siAbsent);
+        ctx.journal.info('Sanctions : %s est débanni (sanction n° %d levée ou échue).', ban.user.username, sanctionId);
+    }
+
+    /** Lève sur Discord ; un échec est retenu, car le fil d'événements du site ne redira pas cette levée. */
+    private async leverOuRetenir(ctx: Contexte, s: SanctionDiscord, enCours?: readonly SanctionDiscord[]): Promise<void> {
+        try {
+            await this.lever(ctx, s, enCours ?? (await ctx.site.sanctions()));
+            this.leveesARefaire.delete(s.sanction_id);
+        } catch (erreur) {
+            this.leveesARefaire.set(s.sanction_id, s);
+            ctx.journal.warn('Sanctions : la levée de la sanction n° %d n’a pas pu se faire sur Discord, elle sera retentée (%s).', s.sanction_id, messageErreur(erreur));
+        }
+    }
+
+    private async lever(ctx: Contexte, s: SanctionDiscord, enCours: readonly SanctionDiscord[]): Promise<void> {
+        const autres = enCours.filter((x) => x.discord_id === s.discord_id && x.sanction_id !== s.sanction_id);
+
+        if (s.type === 'mute') {
+            // Relu chez Discord : la mémoire du bot peut ignorer ce qu'un modérateur vient de poser.
+            const membre = await ctx.guilde.members.fetch({ user: s.discord_id, force: true }).catch(siAbsent);
+
+            if (!membre) {
+                return;
+            }
+
+            const levee = leveeDuMuet(s, membre.communicationDisabledUntilTimestamp, autres, Date.now());
+
+            if (levee.faire === 'retirer') {
                 await membre.disableCommunicationUntil(null, raisonDuBan(s.sanction_id, 'levée sur le site'));
                 ctx.journal.info('Sanctions : l’exclusion de %s est retirée (sanction n° %d levée).', membre.displayName, s.sanction_id);
+            } else if (levee.faire === 'remplacer') {
+                await this.exclure(ctx, membre, levee.jusqua, levee.par);
+            } else if (levee.faire === 'laisser') {
+                ctx.journal.info('Sanctions : l’exclusion de %s reste en place, elle ne vient pas de la sanction n° %d levée.', membre.displayName, s.sanction_id);
             }
 
             return;
         }
 
-        // Seulement le bannissement que le bot a posé pour CETTE sanction, ou celui d'un modérateur que le site a reçu.
-        const ban = await ctx.guilde.bans.fetch(s.discord_id).catch(() => null);
+        const ban = await ctx.guilde.bans.fetch({ user: s.discord_id, force: true }).catch(siAbsent);
+        const levee = ban ? leveeDuBan(s, sanctionDuBan(ban.reason), autres) : null;
 
-        if (ban && (sanctionDuBan(ban.reason) === s.sanction_id || s.origine === 'discord')) {
-            await ctx.guilde.bans.remove(s.discord_id, raisonDuBan(s.sanction_id, 'levée sur le site'));
-            ctx.journal.info('Sanctions : %s est débanni (sanction n° %d levée ou échue).', ban.user.username, s.sanction_id);
+        if (!ban || !levee || levee.faire === 'laisser') {
+            return;
+        }
+
+        await this.debannir(ctx, ban, s.sanction_id, 'levée sur le site');
+
+        // Discord ne change pas la raison d'un bannissement en place : il se repose sous le numéro qui le tient.
+        if (levee.faire === 'reprendre') {
+            await this.bannir(ctx, { discord_id: s.discord_id, sanction_id: levee.par });
         }
     }
 

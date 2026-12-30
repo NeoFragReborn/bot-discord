@@ -4,6 +4,19 @@ Le bot a ses propres numéros de version, indépendants de ceux de NeoFrag Rebor
 la version du site qu'elle demande. Le format suit [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/),
 et les numéros le [versionnage sémantique](https://semver.org/lang/fr/).
 
+## [0.3.3] — 2026-12-30
+
+Demande NeoFrag Reborn **1.2.12** ou plus récent, comme la 0.3.2.
+
+### Corrigé
+- Lever un muet sur le site retirait aussi l'exclusion qu'un modérateur avait posée sur Discord : elle reste en place.
+  Une exclusion se reconnaît à son échéance.
+- Quand un membre a plusieurs muets ou plusieurs bannissements, la fin de l'un n'annule plus celui qui court encore.
+- Sur un serveur de plus de mille bannis, tous les bannissements temporaires sont levés à leur échéance.
+- Une levée refusée pendant une panne passagère est refaite au passage suivant. Un muet levé l'est aussi après un
+  redémarrage, avec un site de la même livraison que cette version du bot ou plus récent.
+- Après un arrêt, le rattrapage du forum reprend tous les fils actifs, et jusqu'à cinq cents messages par fil.
+
 ## [0.3.2] — 2026-12-28
 
 Demande NeoFrag Reborn **1.2.12** ou plus récent, comme la 0.3.1.

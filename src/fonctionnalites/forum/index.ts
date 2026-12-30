@@ -33,7 +33,7 @@ import { FileParCle } from './file.js';
 import { ImagesDuSite } from '../images.js';
 import { messagePourDiscord, tenirDansDiscord } from './markdown.js';
 
-/** Messages d'un fil recopiés au plus quand on le publie à la demande. */
+/** Messages d'un fil lus au plus, quand on le publie à la demande comme au rattrapage (les plus récents). */
 const FIL_MAX = 500;
 
 /** Les images d'un message du site, en aperçus que Discord montre sous le texte. */
@@ -52,11 +52,11 @@ const PERMISSIONS_DU_SALON = [
     ['ManageMessages', PermissionsBitField.Flags.ManageMessages],
 ] as const;
 
-/** Fils d'un salon regardés au plus par un rattrapage (les actifs, puis les plus récents des archivés). */
-const RATTRAPAGE_FILS = 50;
+/** Messages que Discord rend au plus par requête. */
+const MESSAGES_PAR_PAGE = 100;
 
-/** Messages d'un fil regardés au plus par un rattrapage (les plus récents). */
-const RATTRAPAGE_MESSAGES = 100;
+/** Fils archivés d'un salon regardés au plus par un rattrapage (les plus récents), en plus de TOUS les fils actifs. */
+const RATTRAPAGE_ARCHIVES = 50;
 
 export class SynchroForum implements Fonctionnalite {
     readonly nom = 'forum';
@@ -517,7 +517,7 @@ export class SynchroForum implements Fonctionnalite {
         }
 
         // Puis le reste du fil, du plus ancien au plus récent.
-        const suite = (await this.toutLeFil(fil)).filter((m) => m.id !== ouverture.id && !m.author.bot && !m.webhookId && !m.system);
+        const suite = (await this.toutLeFil(ctx, fil)).filter((m) => m.id !== ouverture.id && !m.author.bot && !m.webhookId && !m.system);
 
         for (const m of suite) {
             await this.publierReponse(ctx, sujet.id, m);
@@ -662,7 +662,6 @@ export class SynchroForum implements Fonctionnalite {
         return this.images.contenu(ctx, m);
     }
 
-    /** Le compte Discord de l'auteur d'un message du site (quand Discord ne le dit plus : message effacé). */
     /**
      * L'auteur Discord d'un message supprimé que le bot n'avait plus en mémoire (après un redémarrage) :
      * Discord ne dit alors plus qui l'avait écrit. Seul un auteur Discord non lié vient forcément de
@@ -674,20 +673,33 @@ export class SynchroForum implements Fonctionnalite {
         return message?.external_author?.provider === 'discord' ? message.external_author.external_id : null;
     }
 
-    private async toutLeFil(fil: AnyThreadChannel): Promise<Message[]> {
+    /**
+     * Les messages d'un fil, du plus ancien au plus récent. Discord les rend du plus récent au plus ancien, page par
+     * page : `assez` dit, après chacune, s'il est inutile de remonter plus loin.
+     */
+    private async toutLeFil(ctx: Contexte, fil: AnyThreadChannel, assez?: (lot: readonly Message[]) => Promise<boolean>): Promise<Message[]> {
         const messages: Message[] = [];
         let avant: string | undefined;
 
-        while (messages.length < FIL_MAX) {
-            const lot = await fil.messages.fetch({ limit: 100, ...(avant ? { before: avant } : {}) });
+        for (;;) {
+            const plein = messages.length >= FIL_MAX;
+            const lot = [...(await fil.messages.fetch({ limit: plein ? 1 : MESSAGES_PAR_PAGE, ...(avant ? { before: avant } : {}) })).values()];
 
-            messages.push(...lot.values());
+            if (plein) {
+                if (lot.length) {
+                    this.avertir(ctx, 'Forum : le fil « %s » est trop long, seuls ses %d messages les plus récents sont lus.', fil.name, FIL_MAX);
+                }
 
-            if (lot.size < 100) {
                 break;
             }
 
-            avant = lot.last()?.id;
+            messages.push(...lot);
+
+            if ((await assez?.(lot)) || lot.length < MESSAGES_PAR_PAGE) {
+                break;
+            }
+
+            avant = lot.at(-1)?.id;
         }
 
         return messages.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
@@ -737,34 +749,43 @@ export class SynchroForum implements Fonctionnalite {
                 continue;
             }
 
-            const archives = await canal.threads.fetchArchived({ limit: RATTRAPAGE_FILS }).catch(() => null);
-            const fils = [...(actifs?.threads.filter((f) => f.parentId === canal.id).values() ?? []), ...(archives?.threads.values() ?? [])].slice(0, RATTRAPAGE_FILS);
+            const archives = await canal.threads.fetchArchived({ limit: RATTRAPAGE_ARCHIVES }).catch(() => null);
+            const fils = [...(actifs?.threads.filter((f) => f.parentId === canal.id).values() ?? []), ...(archives?.threads.values() ?? [])];
             const sujetsConnus = await ctx.site.liensConnus('topic', fils.map((f) => f.id));
 
             for (const fil of fils) {
-                await this.file.ajouter(fil.id, async () => {
-                    const sujetId = sujetsConnus.get(fil.id);
+                try {
+                    await this.file.ajouter(fil.id, async () => {
+                        const sujetId = sujetsConnus.get(fil.id);
 
-                    if (sujetId === undefined) {
-                        if (salon.mode !== 'all') {
+                        if (sujetId === undefined) {
+                            if (salon.mode !== 'all') {
+                                return;
+                            }
+
+                            const ouverture = await fil.fetchStarterMessage().catch(() => null);
+                            const sujet = ouverture ? await this.publierFil(ctx, fil, salon, ouverture) : null;
+
+                            if (!sujet) {
+                                return;
+                            }
+
+                            sujets++;
+                            reponses += await this.publierManquants(ctx, fil, sujet.id, ouverture?.id ?? fil.id);
+
                             return;
                         }
 
-                        const ouverture = await fil.fetchStarterMessage().catch(() => null);
-                        const sujet = ouverture ? await this.publierFil(ctx, fil, salon, ouverture) : null;
-
-                        if (!sujet) {
-                            return;
-                        }
-
-                        sujets++;
-                        reponses += await this.publierManquants(ctx, fil, sujet.id, ouverture?.id ?? fil.id);
-
-                        return;
+                        reponses += await this.publierManquants(ctx, fil, sujetId, fil.id);
+                    });
+                } catch (erreur) {
+                    // Un fil qui résiste ne retient pas les suivants ; le site injoignable, si : aucun ne passerait.
+                    if (erreur instanceof ErreurSite && erreur.statut === 0) {
+                        throw erreur;
                     }
 
-                    reponses += await this.publierManquants(ctx, fil, sujetId, fil.id);
-                });
+                    this.avertir(ctx, 'Forum : %s', messageErreur(erreur));
+                }
             }
         }
 
@@ -773,11 +794,20 @@ export class SynchroForum implements Fonctionnalite {
         }
     }
 
-    /** Les réponses récentes d'un fil qui manquent au site, publiées dans l'ordre ; rend leur nombre. */
+    /**
+     * Les réponses d'un fil qui manquent au site, publiées dans l'ordre ; rend leur nombre. La lecture remonte jusqu'à un
+     * message que le site connaît : à partir de là, le bot était en marche.
+     */
     private async publierManquants(ctx: Contexte, fil: AnyThreadChannel, sujetId: number, ouvertureId: string): Promise<number> {
-        const lot = await fil.messages.fetch({ limit: RATTRAPAGE_MESSAGES }).catch(() => null);
-        const candidats = [...(lot?.values() ?? [])].filter((m) => m.id !== ouvertureId && !m.author.bot && !m.webhookId && !m.system).sort((a, b) => a.createdTimestamp - b.createdTimestamp);
-        const connus = await ctx.site.liensConnus('message', candidats.map((m) => m.id));
+        const connus = new Set<string>();
+        const messages = await this.toutLeFil(ctx, fil, async (lot) => {
+            for (const id of (await ctx.site.liensConnus('message', lot.map((m) => m.id))).keys()) {
+                connus.add(id);
+            }
+
+            return connus.has(lot.at(-1)?.id ?? '');
+        });
+        const candidats = messages.filter((m) => m.id !== ouvertureId && !m.author.bot && !m.webhookId && !m.system);
         let publies = 0;
 
         for (const m of candidats.filter((c) => !connus.has(c.id))) {

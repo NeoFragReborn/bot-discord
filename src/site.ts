@@ -430,6 +430,11 @@ export class Site {
         return (await this.requete<{ sanctions: SanctionDiscord[] }>('GET', 'discord/sanctions')).sanctions;
     }
 
+    /** Les muets levés sur le site avant leur terme, sur vingt-huit jours. Un site plus ancien n'en dit rien. */
+    async mutesLeves(): Promise<SanctionDiscord[]> {
+        return (await this.requete<{ levees?: SanctionDiscord[] }>('GET', 'discord/sanctions')).levees ?? [];
+    }
+
     /**
      * Rapporte au site une sanction prononcée sur Discord. Le site refuse ce qui n'est pas sûr : erreurs
      * `executor_unlinked`, `target_unlinked`, `forbidden` (le modérateur n'a pas ce droit sur le site), `refused`.
